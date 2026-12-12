@@ -504,6 +504,10 @@ wait_for_unit() {
 }
 
 # Wait for a TCP port to accept connections.
+# Connects on the server itself (via localhost) rather than checking `ss`:
+# Podman publishes container ports purely via netavark nftables DNAT, so
+# there is no host socket listening on them. Connecting from the server
+# also avoids local ISPs that block outbound port 25.
 wait_for_port() {
     local host="$1"
     local port="$2"
@@ -511,7 +515,8 @@ wait_for_port() {
     local attempt=1
 
     log_info "Waiting for $host:$port to open..."
-    while ! ssh $SSH_OPTS "root@${INSTANCE_IP}" "ss -tln | grep -q ':${port} '" 2>/dev/null; do
+    while ! ssh $SSH_OPTS "root@${INSTANCE_IP}" \
+        "timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/${port}'" 2>/dev/null; do
         if [[ $attempt -ge $max_attempts ]]; then
             log_error "$host:$port not open after $max_attempts attempts"
             return 1
