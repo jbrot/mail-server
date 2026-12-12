@@ -86,7 +86,6 @@ pkgs.dockerTools.buildLayeredImage {
     chown -R 3000:3000 var/lib/rspamd
     chown -R 3000:3000 var/run/rspamd
   '';
-  enableFakechroot = true;
 
   config = {
     Entrypoint = [ "${entrypoint}/bin/entrypoint" ];

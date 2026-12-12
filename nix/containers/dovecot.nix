@@ -107,7 +107,6 @@ pkgs.dockerTools.buildLayeredImage {
     chown 5000:5000 data/mail
     chmod 700 data/mail
   '';
-  enableFakechroot = true;
 
   config = {
     Entrypoint = [ "${entrypoint}/bin/entrypoint" ];

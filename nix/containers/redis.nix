@@ -110,7 +110,6 @@ pkgs.dockerTools.buildLayeredImage {
     chown -R 4000:4000 var/lib/redis
     chown -R 4000:4000 var/run/redis
   '';
-  enableFakechroot = true;
 
   config = {
     Entrypoint = [ "${entrypoint}/bin/entrypoint" ];

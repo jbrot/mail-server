@@ -93,7 +93,6 @@ pkgs.dockerTools.buildLayeredImage {
     chown 2001:root var/spool/smtpd/purge
     chmod 700 var/spool/smtpd/purge
   '';
-  enableFakechroot = true;
 
   config = {
     Entrypoint = [ "${entrypoint}/bin/entrypoint" ];

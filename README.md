@@ -245,6 +245,22 @@ Available tests:
 - `format-data-volume` - Data volume formatting
 - `nixos-config` - NixOS configuration validation
 
+### aarch64 VM tests from an x86_64 host
+
+The VM tests can also run against an aarch64 guest from an x86_64 machine.
+The test driver and QEMU run natively; only the guest is emulated (QEMU TCG,
+no KVM), so expect each test to take several times longer than on x86_64.
+These are not part of `nix flake check`.
+
+Requires aarch64 emulation for building the guest system, e.g. on NixOS:
+`boot.binfmt.emulatedSystems = [ "aarch64-linux" ];`
+
+```bash
+nix build .#aarch64-vm-tests.opensmtpd-standalone --print-build-logs
+```
+
+The same test names as above are available (except `nixos-config`).
+
 ## Operations
 
 ### Viewing logs

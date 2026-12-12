@@ -50,6 +50,67 @@
         in
           baseConfig // { users = (baseConfig.users or {}) // accountUsers; };
 
+      # NixOS VM tests: check name -> test file (each takes { pkgs, self })
+      vmTests = {
+        # VM integration test
+        mail-server-integration = ./nix/tests/mail-server-test.nix;
+        # Standalone OpenSMTPd test (no Dovecot or Rspamd needed)
+        opensmtpd-standalone = ./nix/tests/opensmtpd-test.nix;
+        # Standalone Dovecot test (IMAP/LMTP only)
+        dovecot-standalone = ./nix/tests/dovecot-test.nix;
+        # Mail delivery integration test (OpenSMTPd + Dovecot)
+        mail-delivery = ./nix/tests/mail-delivery-test.nix;
+        # Standalone Rspamd test (spam filtering without OpenSMTPd)
+        rspamd-standalone = ./nix/tests/rspamd-test.nix;
+        # OpenSMTPd + Rspamd integration test (spam filtering and DKIM signing)
+        opensmtpd-rspamd = ./nix/tests/opensmtpd-rspamd-test.nix;
+        # Dovecot + Rspamd integration test (spam/ham learning via IMAP)
+        dovecot-rspamd = ./nix/tests/dovecot-rspamd-test.nix;
+        # Format data volume service test (verifies disk formatting logic)
+        format-data-volume = ./nix/tests/format-data-volume-test.nix;
+        # Monit alerting test (verifies threshold detection)
+        monit-alerts = ./nix/tests/monit-test.nix;
+      };
+
+      # Run a VM test with a foreign-architecture guest. The test driver and
+      # qemu run natively on hostSystem; only the guest is emulated (QEMU TCG).
+      # Guest packages are built for guestSystem (needs binfmt emulation or a
+      # remote builder for guestSystem).
+      mkEmulatedVmTest = { hostSystem, guestSystem }: testFile:
+        let
+          hostPkgs = nixpkgsFor.${hostSystem};
+          guestPkgs = nixpkgsFor.${guestSystem};
+          nixosLib = import "${nixpkgs}/nixos/lib" { inherit (nixpkgs) lib; };
+
+          # Drop-in replacement for pkgs.testers.runNixOSTest, which would
+          # otherwise use guestPkgs for the driver and qemu as well (making
+          # them run under qemu-user too: double emulation).
+          runNixOSTest = testModule: nixosLib.runTest {
+            imports = [ testModule ];
+            inherit hostPkgs;
+            node.pkgs = guestPkgs;
+            # qemu_test only includes the host's own target; full qemu has
+            # qemu-system-<guest>
+            qemu.package = hostPkgs.qemu;
+            defaults = { lib, ... }: {
+              # TCG can use multiple host threads (MTTCG); with fewer vCPUs
+              # udev coldplug is slow enough that the backdoor's serial
+              # device wait times out
+              virtualisation.cores = lib.mkForce 4;
+              systemd.settings.Manager = {
+                DefaultDeviceTimeoutSec = lib.mkForce 1800;
+                DefaultTimeoutStartSec = lib.mkForce 1800;
+              };
+            };
+          };
+        in
+        # Tests keep the guest pkgs (their scripts run guest binaries such as
+        # swaks inside the VM); only runNixOSTest is swapped.
+        import testFile {
+          pkgs = guestPkgs // { testers = guestPkgs.testers // { inherit runNixOSTest; }; };
+          inherit self;
+        };
+
     in
     {
       # Container images built with dockerTools
@@ -197,52 +258,19 @@
         // (if system == mailServerConfig.architecture then {
           # Verify NixOS configuration evaluates
           nixos-config = self.nixosConfigurations.mail-server.config.system.build.toplevel;
-
-          # VM integration test
-          mail-server-integration = import ./nix/tests/mail-server-test.nix {
-            inherit pkgs self;
-          };
-
-          # Standalone OpenSMTPd test (no Dovecot or Rspamd needed)
-          opensmtpd-standalone = import ./nix/tests/opensmtpd-test.nix {
-            inherit pkgs self;
-          };
-
-          # Standalone Dovecot test (IMAP/LMTP only)
-          dovecot-standalone = import ./nix/tests/dovecot-test.nix {
-            inherit pkgs self;
-          };
-
-          # Mail delivery integration test (OpenSMTPd + Dovecot)
-          mail-delivery = import ./nix/tests/mail-delivery-test.nix {
-            inherit pkgs self;
-          };
-
-          # Standalone Rspamd test (spam filtering without OpenSMTPd)
-          rspamd-standalone = import ./nix/tests/rspamd-test.nix {
-            inherit pkgs self;
-          };
-
-          # OpenSMTPd + Rspamd integration test (spam filtering and DKIM signing)
-          opensmtpd-rspamd = import ./nix/tests/opensmtpd-rspamd-test.nix {
-            inherit pkgs self;
-          };
-
-          # Dovecot + Rspamd integration test (spam/ham learning via IMAP)
-          dovecot-rspamd = import ./nix/tests/dovecot-rspamd-test.nix {
-            inherit pkgs self;
-          };
-
-          # Format data volume service test (verifies disk formatting logic)
-          format-data-volume = import ./nix/tests/format-data-volume-test.nix {
-            inherit pkgs;
-          };
-
-          # Monit alerting test (verifies threshold detection)
-          monit-alerts = import ./nix/tests/monit-test.nix {
-            inherit pkgs;
-          };
-        } else {})
+        }
+        # VM tests (see vmTests above)
+        // builtins.mapAttrs (_: testFile: import testFile { inherit pkgs self; }) vmTests
+        else {})
       );
+
+      # aarch64 VM tests run from an x86_64 host (driver + qemu native, guest
+      # emulated). Kept out of `checks` so `nix flake check` stays fast; run with
+      #   nix build -L .#aarch64-vm-tests.<test>
+      # Requires aarch64-linux in extra-platforms (binfmt) to build the guest.
+      legacyPackages.x86_64-linux.aarch64-vm-tests =
+        builtins.mapAttrs
+          (_: mkEmulatedVmTest { hostSystem = "x86_64-linux"; guestSystem = "aarch64-linux"; })
+          vmTests;
     };
 }
