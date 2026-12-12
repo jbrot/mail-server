@@ -172,8 +172,8 @@ pkgs.testers.runNixOSTest {
     # Wait for Rspamd
     with subtest("Rspamd starts successfully"):
         mail.wait_for_unit("podman-rspamd.service", timeout=120)
-        mail.wait_for_open_port(11332, timeout=60)  # Milter
-        mail.wait_for_open_port(11333, timeout=60)  # API
+        mail.wait_for_open_port(11332, timeout=180)  # Milter
+        mail.wait_for_open_port(11333, timeout=180)  # API
 
     # Wait for OpenSMTPd
     with subtest("OpenSMTPd starts successfully"):

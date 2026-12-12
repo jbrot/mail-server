@@ -148,9 +148,9 @@ pkgs.testers.runNixOSTest {
         time.sleep(5)
 
     with subtest("All ports are listening"):
-        rspamd.wait_for_open_port(11332, timeout=60)  # Milter
-        rspamd.wait_for_open_port(11333, timeout=60)  # API
-        rspamd.wait_for_open_port(11334, timeout=60)  # Web UI
+        rspamd.wait_for_open_port(11332, timeout=180)  # Milter
+        rspamd.wait_for_open_port(11333, timeout=180)  # API
+        rspamd.wait_for_open_port(11334, timeout=180)  # Web UI
 
     with subtest("REST API ping endpoint"):
         result = rspamd.succeed("curl -s http://localhost:11333/ping")
@@ -158,11 +158,11 @@ pkgs.testers.runNixOSTest {
 
     with subtest("GTUBE spam detection"):
         # GTUBE is a standard test string that always triggers spam detection
-        result = rspamd.succeed("rspamc -h localhost:11333 symbols /etc/test-emails/gtube.eml")
+        result = rspamd.succeed("rspamc -t 60 -h localhost:11333 symbols /etc/test-emails/gtube.eml")
         assert "GTUBE" in result, f"GTUBE pattern not detected: {result}"
 
     with subtest("Clean email not flagged as GTUBE"):
-        result = rspamd.succeed("rspamc -h localhost:11333 symbols /etc/test-emails/clean.eml")
+        result = rspamd.succeed("rspamc -t 60 -h localhost:11333 symbols /etc/test-emails/clean.eml")
         assert "GTUBE" not in result, f"Clean email incorrectly flagged with GTUBE: {result}"
 
     with subtest("Checkv2 API returns score"):

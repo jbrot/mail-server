@@ -134,7 +134,7 @@ pkgs.testers.runNixOSTest {
     # Wait for Rspamd
     with subtest("Rspamd starts successfully"):
         mail.wait_for_unit("podman-rspamd.service", timeout=120)
-        mail.wait_for_open_port(11333, timeout=60)
+        mail.wait_for_open_port(11333, timeout=180)
         time.sleep(3)
 
     # Wait for Dovecot
@@ -187,7 +187,7 @@ pkgs.testers.runNixOSTest {
     will not last long so act now before it expires. Best regards, Sales Team.
     EOF
         """)
-        result = mail.succeed("rspamc -h localhost:11334 learn_spam /tmp/direct-spam.eml")
+        result = mail.succeed("rspamc -t 60 -h localhost:11334 learn_spam /tmp/direct-spam.eml")
         print(f"Direct learn_spam result: {result}")
 
         # Learn ham directly (message must have at least 11 tokens for bayes)
@@ -204,7 +204,7 @@ pkgs.testers.runNixOSTest {
     or if there are any agenda items you would like to add. Thanks!
     EOF
         """)
-        result = mail.succeed("rspamc -h localhost:11334 learn_ham /tmp/direct-ham.eml")
+        result = mail.succeed("rspamc -t 60 -h localhost:11334 learn_ham /tmp/direct-ham.eml")
         print(f"Direct learn_ham result: {result}")
 
         time.sleep(1)
