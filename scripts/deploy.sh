@@ -813,7 +813,9 @@ test_dkim() {
     local dns_attempts=18
     local txt_value=""
     for ((i=1; i<=dns_attempts; i++)); do
-        txt_value=$(run_dig +short TXT "$dkim_record" @8.8.8.8 2>/dev/null | tr -d '"' || echo "")
+        # Keys >1024 bits are split into several <=255-byte strings ("a" "b" ...);
+        # join them without separators (as DKIM verifiers do) before stripping quotes
+        txt_value=$(run_dig +short TXT "$dkim_record" @8.8.8.8 2>/dev/null | sed 's/" "//g' | tr -d '"' || echo "")
         if [[ -n "$txt_value" ]]; then
             dns_ok=true
             break

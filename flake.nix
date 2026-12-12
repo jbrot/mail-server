@@ -251,7 +251,8 @@
           inherit (smokeTests)
             rspamd-config-check
             opensmtpd-config-check
-            dovecot-config-check;
+            dovecot-config-check
+            dkim-route53-change-batch-check;
         }
         # NixOS config and VM tests only on the configured architecture
         # (VM tests require KVM; nix flake check runs only checks matching host system)

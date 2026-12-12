@@ -155,6 +155,10 @@ pkgs.testers.runNixOSTest {
     with subtest("DKIM key generated"):
         mail.wait_for_unit("dkim-key-manager.service")
         mail.succeed("test -f /data/rspamd/dkim/test.local.mail.key")
+        # Key is private to rspamd, and no temporary files are left behind
+        perms = mail.succeed("stat -c '%a %u' /data/rspamd/dkim/test.local.mail.key").strip()
+        assert perms == "600 3000", f"unexpected DKIM key permissions/owner: {perms}"
+        mail.fail("ls /data/rspamd/dkim/*.new")
 
     # Create mail directories
     with subtest("Create mail directories"):
@@ -292,7 +296,18 @@ pkgs.testers.runNixOSTest {
         assert "s=mail" in msg_content, \
             "DKIM selector (s=mail) not found in signature"
 
-        print("DKIM signature found with correct domain and selector!")
+        # Verify the signature was made with a 4096-bit RSA key: an RSA
+        # signature is as long as the modulus (512 bytes = 684 base64 chars)
+        import re
+        header_match = re.search(r"^DKIM-Signature:.*?(?=^\S)", msg_content, re.M | re.S)
+        assert header_match is not None, "could not extract DKIM-Signature header"
+        b_match = re.search(r"\bb=([^;]*)", header_match.group(0))
+        assert b_match is not None, f"no b= tag in DKIM-Signature: {header_match.group(0)}"
+        sig_b64 = re.sub(r"\s", "", b_match.group(1))
+        assert len(sig_b64) == 684, \
+            f"expected 4096-bit RSA signature (684 base64 chars), got {len(sig_b64)}"
+
+        print("DKIM signature found with correct domain, selector and 4096-bit key!")
 
     print("OpenSMTPd + Rspamd integration test passed!")
   '';

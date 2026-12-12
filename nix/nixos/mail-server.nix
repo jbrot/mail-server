@@ -319,7 +319,8 @@ in
         fi
 
         echo "Generating DKIM key for $DOMAIN with selector $SELECTOR..."
-        ${pkgs.rspamd}/bin/rspamadm dkim_keygen -s "$SELECTOR" -d "$DOMAIN" \
+        ${pkgs.rspamd}/bin/rspamadm dkim_keygen -b ${toString config.services.dkimKeyManager.keyBits} \
+          -s "$SELECTOR" -d "$DOMAIN" \
           -k "$KEY_DIR/$DOMAIN.$SELECTOR.key" > "$KEY_DIR/$DOMAIN.$SELECTOR.txt"
 
         # Fix permissions for rspamd container (UID 3000)

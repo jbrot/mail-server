@@ -6,6 +6,8 @@
 let
   cfg = config.services.dkimKeyManager;
 
+  changeBatchBuilder = pkgs.callPackage ./dkim-route53-change-batch.nix { };
+
   keyPath = "/data/rspamd/dkim/${cfg.domain}.${cfg.selector}.key";
   pubKeyPath = "/data/rspamd/dkim/${cfg.domain}.${cfg.selector}.txt";
   dnsRecordName = "${cfg.selector}._domainkey.${cfg.domain}";
@@ -23,6 +25,16 @@ in
       type = lib.types.str;
       default = "mail";
       description = "DKIM selector";
+    };
+
+    keyBits = lib.mkOption {
+      type = lib.types.ints.between 2048 4096;
+      default = 4096;
+      description = ''
+        RSA key size in bits for newly generated keys. Existing keys are not
+        regenerated; change the selector to rotate to a new key.
+        RFC 8301 requires verifiers to support 1024-4096 bit keys.
+      '';
     };
 
     route53 = {
@@ -53,7 +65,7 @@ in
         RemainAfterExit = true;
       };
 
-      path = [ pkgs.rspamd pkgs.awscli2 pkgs.jq ];
+      path = [ pkgs.rspamd pkgs.awscli2 pkgs.jq changeBatchBuilder ];
 
       script = ''
         set -euo pipefail
@@ -85,45 +97,42 @@ in
         fi
         ''}
 
-        # Generate DKIM key
-        echo "Generating DKIM key for $DOMAIN with selector $SELECTOR..."
+        # Generate the key into temporary files. The key only moves to KEY_PATH
+        # once everything (including publishing DNS) has succeeded, because the
+        # existence of KEY_PATH is what marks this service as done. A failed
+        # run is therefore retried in full on the next start, instead of
+        # leaving rspamd signing with a key whose DNS record was never created.
+        TMP_KEY="$KEY_PATH.new"
+        TMP_PUB="$PUB_PATH.new"
+        rm -f "$TMP_KEY" "$TMP_PUB"
+
+        echo "Generating ${toString cfg.keyBits}-bit DKIM key for $DOMAIN with selector $SELECTOR..."
         mkdir -p "$(dirname "$KEY_PATH")"
-        rspamadm dkim_keygen -s "$SELECTOR" -d "$DOMAIN" \
-          -k "$KEY_PATH" > "$PUB_PATH"
+        rspamadm dkim_keygen -b ${toString cfg.keyBits} -s "$SELECTOR" -d "$DOMAIN" \
+          -k "$TMP_KEY" > "$TMP_PUB"
 
         # Fix permissions for rspamd container (UID 3000)
-        chown 3000:3000 "$KEY_PATH" "$PUB_PATH"
-        chmod 600 "$KEY_PATH"
-        chmod 644 "$PUB_PATH"
-
-        echo "DKIM key generated successfully"
+        chown 3000:3000 "$TMP_KEY" "$TMP_PUB"
+        chmod 600 "$TMP_KEY"
+        chmod 644 "$TMP_PUB"
 
         ${lib.optionalString cfg.route53.enable ''
-        # Extract the full TXT record value from rspamadm output
-        # The output format is: selector._domainkey.domain IN TXT ( "v=DKIM1; k=rsa;" "p=..." ) ;
-        # We extract all quoted strings, remove quotes, and join with space
-        TXT_VALUE=$(grep -o '"[^"]*"' "$PUB_PATH" | tr -d '"' | tr '\n' ' ' | sed 's/ $//')
+        # Build the change batch (splits the record into <=255-byte strings)
+        CHANGE_BATCH=$(dkim-route53-change-batch "$TMP_PUB" "$DNS_RECORD")
 
-        # Create Route53 TXT record
         echo "Creating Route53 TXT record for $DNS_RECORD..."
         aws route53 change-resource-record-sets \
           --hosted-zone-id "${cfg.route53.zoneId}" \
-          --change-batch "{
-            \"Changes\": [{
-              \"Action\": \"CREATE\",
-              \"ResourceRecordSet\": {
-                \"Name\": \"$DNS_RECORD\",
-                \"Type\": \"TXT\",
-                \"TTL\": 3600,
-                \"ResourceRecords\": [{
-                  \"Value\": \"\\\"$TXT_VALUE\\\"\"
-                }]
-              }
-            }]
-          }"
+          --change-batch "$CHANGE_BATCH"
 
         echo "Route53 TXT record created successfully"
         ''}
+
+        # Commit: public record first, private key last
+        mv -f "$TMP_PUB" "$PUB_PATH"
+        mv -f "$TMP_KEY" "$KEY_PATH"
+
+        echo "DKIM key generated successfully"
       '';
     };
   };
