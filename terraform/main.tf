@@ -156,6 +156,14 @@ resource "aws_instance" "mail_server" {
   vpc_security_group_ids = [aws_security_group.mail_server.id]
   iam_instance_profile   = aws_iam_instance_profile.mail_server.name
 
+  # IMDSv2 only, and hop limit 1 so the token response cannot traverse the
+  # extra NAT hop into Podman containers. Only host services need IMDS.
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+  }
+
   root_block_device {
     volume_size           = var.root_volume_size
     volume_type           = "gp3"
@@ -318,6 +326,13 @@ resource "aws_iam_role_policy" "route53_dkim" {
         Effect   = "Allow"
         Action   = "route53:ListResourceRecordSets"
         Resource = "arn:aws:route53:::hostedzone/${local.zone_id}"
+        # Instance role credentials only work when used from within our VPC,
+        # so exfiltrated credentials are useless elsewhere.
+        Condition = {
+          StringEquals = {
+            "aws:EC2InstanceSourceVPC" = aws_security_group.mail_server.vpc_id
+          }
+        }
       },
       {
         Sid      = "CreateDkimRecord"
@@ -325,6 +340,9 @@ resource "aws_iam_role_policy" "route53_dkim" {
         Action   = "route53:ChangeResourceRecordSets"
         Resource = "arn:aws:route53:::hostedzone/${local.zone_id}"
         Condition = {
+          StringEquals = {
+            "aws:EC2InstanceSourceVPC" = aws_security_group.mail_server.vpc_id
+          }
           "ForAllValues:StringEquals" = {
             "route53:ChangeResourceRecordSetsRecordTypes" = ["TXT"]
             "route53:ChangeResourceRecordSetsActions"     = ["CREATE"]

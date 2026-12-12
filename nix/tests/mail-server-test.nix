@@ -306,6 +306,30 @@ pkgs.testers.runNixOSTest {
         assert "Hello from the internet" in result, f"Expected greeting not found in response: {result}"
         print("OpenSMTPd can reach internet and got expected response - OK")
 
+    # Containers must not reach the cloud instance metadata service (IMDS), which
+    # hands out the instance role credentials. Simulate IMDS by giving the internet
+    # VM's nginx the link-local address 169.254.169.254 and routing it via eth1.
+    with subtest("Containers cannot reach instance metadata service"):
+        internet.succeed("ip addr add 169.254.169.254/32 dev eth1")
+        mail.succeed("ip route add 169.254.169.254/32 dev eth1")
+
+        imds_cmd = "exec 3<>/dev/tcp/169.254.169.254/80; echo -e 'GET / HTTP/1.0\\r\\nHost: 169.254.169.254\\r\\n\\r\\n' >&3; cat <&3; exec 3>&-"
+
+        # Positive control: the host itself can reach the fake IMDS
+        result = mail.succeed(f"timeout 5 bash -c \"{imds_cmd}\"")
+        assert "Hello from the internet" in result, f"Host could not reach fake IMDS: {result}"
+        print("Host can reach 169.254.169.254 - OK (fake IMDS works)")
+
+        # Negative test: OpenSMTPd has unrestricted internet egress, yet must not reach IMDS
+        mail.fail(f"podman exec opensmtpd timeout 5 bash -c \"{imds_cmd}\"")
+
+        # Confirm it was our rule that dropped it (not some other filter)
+        mail.wait_until_succeeds("journalctl -k --no-pager | grep -q 'container-imds-blocked: .*DST=169.254.169.254'", timeout=10)
+        print("OpenSMTPd blocked from 169.254.169.254 by container-imds rule - OK")
+
+        mail.succeed("ip route del 169.254.169.254/32 dev eth1")
+        internet.succeed("ip addr del 169.254.169.254/32 dev eth1")
+
     with subtest("Dovecot cannot reach internet"):
         # Dovecot is on imap-external network (for port publishing) but egress is blocked via nftables
         mail.fail(f"podman exec dovecot timeout 3 bash -c 'echo > /dev/tcp/{internet_ip}/80'")
@@ -338,6 +362,8 @@ pkgs.testers.runNixOSTest {
         assert "dport 53 accept" in firewall_rules, "DNS allow rule missing"
         assert "dport 22 accept" in firewall_rules, "SSH allow rule missing"
         assert "policy drop" in firewall_rules, "default drop policy missing"
+        assert "ip daddr 169.254.0.0/16" in firewall_rules, "container->link-local (IMDS) block missing"
+        assert "container-imds-blocked" in firewall_rules, "container-imds log prefix missing"
         print("host-firewall rules configured correctly")
 
     # Test container-to-host blocking (except DNS)

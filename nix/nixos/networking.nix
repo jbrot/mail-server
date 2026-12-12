@@ -54,6 +54,17 @@
 
         # Everything else dropped by policy
       }
+
+      # === Container -> link-local (AWS IMDS, VPC DNS, etc.) ===
+      # Containers must never reach the instance metadata service: it hands out
+      # the instance role credentials. Host services (dkim-key-manager) are
+      # unaffected since their traffic goes through output, not forward.
+      # Container DNS goes via aardvark-dns on the host (input chain), not here.
+      chain forward {
+        type filter hook forward priority filter - 10; policy accept;
+
+        iifname "podman*" ip daddr 169.254.0.0/16 log prefix "container-imds-blocked: " drop
+      }
     '';
   };
 
