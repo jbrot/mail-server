@@ -128,6 +128,12 @@ pkgs.testers.runNixOSTest {
       "test_spam_pattern.map" = ''
         /TEST_SPAM_MARKER/i
       '';
+      # The internet VM is not a "local" sender, so its mail is greylisted
+      # (it has no DNS, so it scores above the greylist threshold). Shorten
+      # the greylist period so retries (see send_from_internet) pass quickly.
+      "greylist.conf" = ''
+        timeout = 2s;
+      '';
     };
 
     # Enable debug logging to see rspamd verdicts
@@ -197,6 +203,17 @@ pkgs.testers.runNixOSTest {
     mail_ip = mail.succeed("ip -4 addr show eth1 | grep -oP '(?<=inet\\s)\\d+(\\.\\d+){3}'").strip()
     print(f"Internet VM IP (eth1): {internet_ip}")
     print(f"Mail VM IP (eth1): {mail_ip}")
+
+    def send_from_internet(swaks_args):
+        """Send mail from the internet VM like a real MTA: retry while greylisted (451)."""
+        for attempt in range(1, 11):
+            status, output = internet.execute(f"swaks {swaks_args} 2>&1")
+            if status == 0:
+                return output
+            assert "451" in output, f"swaks failed (not greylisting):\n{output}"
+            print(f"Greylisted on attempt {attempt}, retrying like a real MTA...")
+            time.sleep(3)
+        raise AssertionError("message still greylisted after 10 attempts")
 
     # Verify host-level connectivity between VMs
     mail.succeed(f"ping -c1 -W2 {internet_ip}")
@@ -379,11 +396,42 @@ pkgs.testers.runNixOSTest {
         mail.fail(f"podman exec dovecot timeout 2 bash -c 'echo > /dev/tcp/{gateway}/22'")
         print(f"Dovecot blocked from host SSH ({gateway}:22) - OK")
 
+    # Rspamd skips SPF/DKIM/DMARC (and other sender checks) for "local" addresses.
+    # Only loopback may be local: container networks, the VPC (172.16/12) and the
+    # VM test network (192.168/16) are not, so mail from them is fully checked.
+    with subtest("Rspamd treats only loopback as local"):
+        mail.succeed("""
+    cat > /tmp/local-check.eml << 'EOF'
+    From: someone@example.org
+    To: testuser@test.local
+    Subject: Local address check
+    Message-ID: <local-addrs-test@example.org>
+
+    Hello, this message checks which sender addresses rspamd treats as local.
+    EOF
+        """)
+
+        def spf_evaluated(ip):
+            symbols = mail.succeed(
+                f"podman exec -i rspamd rspamc -t 30 -h localhost:11333 --ip {ip} "
+                f"--from someone@example.org symbols < /tmp/local-check.eml"
+            )
+            return "R_SPF_" in symbols
+
+        assert not spf_evaluated("127.0.0.1"), "loopback should be local (SPF skipped)"
+        # Container nets, AWS VPC, test net, plus the other ranges in rspamd's
+        # built-in default (which local.d would have merged in), and a public IP.
+        # (fe80::/10 is omitted: rspamd hard-codes IPv6 link-local as local,
+        # independent of local_addrs; it can't be routed from the internet.)
+        for ip in ["10.89.0.5", "10.89.100.5", "172.31.1.1", "192.168.1.1",
+                   "169.254.1.1", "fd00::1", "203.0.113.5"]:
+            assert spf_evaluated(ip), f"{ip} is treated as local: SPF was not evaluated"
+        print("Only loopback is local; container, VPC and test networks get full checks - OK")
+
     # Test SMTP mail delivery from external client (internet VM)
     with subtest("SMTP accepts mail from external client"):
         # Send test email via swaks from internet VM (simulates external sender)
-        internet.succeed(
-            f"swaks "
+        send_from_internet(
             f"--to testuser@test.local "
             f"--from sender@external.com "
             f"--server {mail_ip} "
@@ -408,8 +456,7 @@ pkgs.testers.runNixOSTest {
 
         # Send email with TEST_SPAM_MARKER subject via SMTP from internet VM
         # This should trigger the custom rspamd rule (score=10) -> X-Spam: Yes -> sieve -> Junk
-        internet.succeed(
-            f"swaks "
+        send_from_internet(
             f"--to testuser@test.local "
             f"--from spammer@example.com "
             f"--server {mail_ip} "

@@ -106,10 +106,14 @@ let
   '';
 
   # Generate options.inc
+  # Deployed to override.d, NOT local.d: rspamd includes local.d/options.inc
+  # with duplicate=merge, which appends to arrays. local_addrs there would be
+  # added to rspamd's default (all RFC 1918 ranges, fd00::/8, 169.254.0.0/16,
+  # fe80::/10) instead of replacing it.
   optionsInc = pkgs.writeText "options.inc" ''
     # Rspamd general options
 
-    # Local networks (trusted)
+    # Local networks (trusted; sender checks skipped)
     local_addrs = [${lib.concatMapStringsSep ", " (s: "\"${s}\"") cfg.localNetworks}];
   '';
 
@@ -344,14 +348,14 @@ in
     # Network settings
     localNetworks = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [
-        "127.0.0.0/8"
-        "::1"
-        "10.0.0.0/8"
-        "172.16.0.0/12"
-        "192.168.0.0/16"
-      ];
-      description = "Trusted local networks";
+      default = [ "127.0.0.0/8" "::1" ];
+      description = ''
+        Addresses rspamd treats as local (local_addrs). Mail from these skips
+        SPF/DKIM/DMARC checks and other sender checks. Authenticated users are
+        recognized by their login, not by address, so this need not include
+        container networks; including them would also exempt anything else
+        in those ranges (e.g. other hosts in the VPC).
+      '';
     };
 
     # Logging
@@ -435,6 +439,7 @@ in
       volumes = [
         "/data/rspamd:/data/rspamd"
         "/etc/rspamd/local.d:/etc/rspamd/local.d:ro"
+        "/etc/rspamd/override.d:/etc/rspamd/override.d:ro"
       ];
 
       # Environment
@@ -499,6 +504,7 @@ in
     systemd.tmpfiles.rules = [
       "d /etc/rspamd 0755 root root -"
       "d /etc/rspamd/local.d 0755 root root -"
+      "d /etc/rspamd/override.d 0755 root root -"
       "d /data/rspamd 0755 3000 3000 -"
       "d /data/rspamd/dkim 0700 3000 3000 -"
       "d /data/redis 0755 4000 4000 -"
@@ -536,7 +542,7 @@ in
         mode = "0644";
       };
 
-      "rspamd/local.d/options.inc" = {
+      "rspamd/override.d/options.inc" = {
         source = optionsInc;
         mode = "0644";
       };
