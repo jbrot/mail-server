@@ -133,6 +133,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import re
     import time
 
     rspamd.start()
@@ -160,6 +161,21 @@ pkgs.testers.runNixOSTest {
         # GTUBE is a standard test string that always triggers spam detection
         result = rspamd.succeed("rspamc -t 60 -h localhost:11333 symbols /etc/test-emails/gtube.eml")
         assert "GTUBE" in result, f"GTUBE pattern not detected: {result}"
+
+    with subtest("Per-message log line records the verdict"):
+        # rspamd logs one summary line per scanned message (rspamd_task_write_log)
+        # using log_format. It must contain the real verdict, not a literal template.
+        rspamd.wait_until_succeeds(
+            "podman logs rspamd 2>&1 | grep rspamd_task_write_log | grep -q GTUBE",
+            timeout=30,
+        )
+        log_line = rspamd.succeed(
+            "podman logs rspamd 2>&1 | grep rspamd_task_write_log | grep GTUBE | tail -1"
+        )
+        print(f"Task log line: {log_line}")
+        assert re.search(r"\(default: \w \(reject\): \[[\d.]+/[\d.]+\] \[.*GTUBE\(", log_line), \
+            f"verdict (action, score, symbols) missing from task log: {log_line}"
+        assert "%m" not in log_line and "$" not in log_line, f"unexpanded log template: {log_line}"
 
     with subtest("Clean email not flagged as GTUBE"):
         result = rspamd.succeed("rspamc -t 60 -h localhost:11333 symbols /etc/test-emails/clean.eml")

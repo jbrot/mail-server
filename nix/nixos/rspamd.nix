@@ -124,8 +124,9 @@ let
     type = "console";
     level = "${cfg.logLevel}";
 
-    # Log format
-    log_format = "[%t] <%p> %m";
+    # log_format is intentionally left at rspamd's default: it is the template
+    # for the per-message summary line (score, action, symbols, ip, from, rcpts)
+    # and uses $variables. A custom value replaces that whole line.
   '';
 
 in
