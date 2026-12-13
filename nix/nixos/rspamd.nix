@@ -79,6 +79,19 @@ let
     allow_username_mismatch = true;
   '';
 
+  # Generate dmarc.conf
+  # By default rspamd only scores DMARC failures (DMARC_POLICY_REJECT = 2.0),
+  # which is far below any action threshold, so mail forging a p=reject
+  # domain (including our own) is delivered normally. `actions` makes rspamd
+  # apply the sender domain's published policy instead.
+  dmarcConf = pkgs.writeText "dmarc.conf" ''
+    # DMARC policy enforcement
+    actions = {
+      reject = "${cfg.dmarc.rejectAction}";
+      quarantine = "add header";
+    }
+  '';
+
   # Generate classifier-bayes.conf
   classifierBayesConf = pkgs.writeText "classifier-bayes.conf" ''
     # Bayes classifier configuration
@@ -305,6 +318,30 @@ in
         type = lib.types.str;
         default = "/data/rspamd/dkim/$domain.$selector.key";
         description = "Path template for DKIM private keys";
+      };
+    };
+
+    # DMARC policy enforcement
+    dmarc = {
+      enforce = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Apply sender domains' DMARC policies to failing inbound mail:
+          p=quarantine is filed as spam (add header -> Junk) and p=reject gets
+          rejectAction. When false, rspamd only adds a small score.
+        '';
+      };
+
+      rejectAction = lib.mkOption {
+        type = lib.types.enum [ "reject" "add header" ];
+        default = "reject";
+        description = ''
+          Action for mail failing DMARC against a p=reject domain. "reject"
+          refuses it during the SMTP session (no backscatter). "add header"
+          files it to Junk instead, which is gentler on legitimate mail broken
+          by old-style forwarders or mailing lists.
+        '';
       };
     };
 
@@ -542,6 +579,12 @@ in
         source = classifierBayesConf;
         mode = "0644";
       };
+    } // lib.optionalAttrs cfg.dmarc.enforce {
+      "rspamd/local.d/dmarc.conf" = {
+        source = dmarcConf;
+        mode = "0644";
+      };
+    } // {
 
       "rspamd/override.d/options.inc" = {
         source = optionsInc;

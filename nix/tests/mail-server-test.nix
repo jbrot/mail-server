@@ -163,6 +163,24 @@ pkgs.testers.runNixOSTest {
         local = "/local/";
         domain = "local";
         expand-hosts = true;
+
+        # SPF/DMARC records for the DMARC enforcement tests. Test VLAN
+        # addresses: internet VM = 192.168.1.1, mail VM = 192.168.1.2
+        # (asserted in the test script).
+        txt-record = [
+          # Our own domain: only the mail server may send (like jbrot.com)
+          ''test.local,"v=spf1 ip4:192.168.1.2 -all"''
+          ''_dmarc.test.local,"v=DMARC1; p=reject"''
+          # Strict domain the internet VM may NOT send for
+          ''reject.example.org,"v=spf1 ip4:192.0.2.1 -all"''
+          ''_dmarc.reject.example.org,"v=DMARC1; p=reject"''
+          # Quarantine-policy domain the internet VM may NOT send for
+          ''quarantine.example.org,"v=spf1 ip4:192.0.2.1 -all"''
+          ''_dmarc.quarantine.example.org,"v=DMARC1; p=quarantine"''
+          # Control: strict domain the internet VM IS authorized for
+          ''aligned.example.org,"v=spf1 ip4:192.168.1.1 -all"''
+          ''_dmarc.aligned.example.org,"v=DMARC1; p=reject"''
+        ];
       };
     };
 
@@ -203,17 +221,26 @@ pkgs.testers.runNixOSTest {
     mail_ip = mail.succeed("ip -4 addr show eth1 | grep -oP '(?<=inet\\s)\\d+(\\.\\d+){3}'").strip()
     print(f"Internet VM IP (eth1): {internet_ip}")
     print(f"Mail VM IP (eth1): {mail_ip}")
+    # The SPF records served by dnsmasq (see services.dnsmasq) hardcode these
+    assert internet_ip == "192.168.1.1", f"unexpected internet VM IP {internet_ip}"
+    assert mail_ip == "192.168.1.2", f"unexpected mail VM IP {mail_ip}"
 
-    def send_from_internet(swaks_args):
-        """Send mail from the internet VM like a real MTA: retry while greylisted (451)."""
+    def try_send_from_internet(swaks_args):
+        """Send mail from the internet VM like a real MTA: retry while greylisted
+        (451), return (status, output) of the first final (non-451) attempt."""
         for attempt in range(1, 11):
             status, output = internet.execute(f"swaks {swaks_args} 2>&1")
-            if status == 0:
-                return output
-            assert "451" in output, f"swaks failed (not greylisting):\n{output}"
+            if status == 0 or "<** 451" not in output:
+                return status, output
             print(f"Greylisted on attempt {attempt}, retrying like a real MTA...")
             time.sleep(3)
         raise AssertionError("message still greylisted after 10 attempts")
+
+    def send_from_internet(swaks_args):
+        """Send mail from the internet VM; it must be accepted."""
+        status, output = try_send_from_internet(swaks_args)
+        assert status == 0, f"swaks failed:\n{output}"
+        return output
 
     # Verify host-level connectivity between VMs
     mail.succeed(f"ping -c1 -W2 {internet_ip}")
@@ -478,6 +505,78 @@ pkgs.testers.runNixOSTest {
         assert "X-Spam: yes" in junk_content, \
             f"X-Spam header not found in message: {junk_content[:500]}"
         print("SUCCESS: E2E spam filtering works - message delivered to Junk with X-Spam header")
+
+    # DMARC enforcement: rspamd must apply the sender domain's published policy
+    # (records served by dnsmasq), not just add a small score. Covers forging
+    # our own domain, p=reject, p=quarantine, and an authorized sender control.
+    with subtest("DMARC policies enforced on inbound mail"):
+        def send_dmarc_case(sender, token):
+            return try_send_from_internet(
+                f"--to testuser@test.local "
+                f"--from {sender} "
+                f"--server {mail_ip} "
+                f"--port 25 "
+                f"--timeout 30 "
+                f"--header 'Subject: DMARC test {token}' "
+                f"--header 'Message-Id: <{token}@internet>' "
+                f"--body 'DMARC enforcement test message {token}'"
+            )
+
+        def task_log(token):
+            """rspamd's per-message summary line for the final attempt of a message"""
+            return mail.succeed(
+                f"podman logs rspamd 2>&1 | grep rspamd_task_write_log | grep '<{token}@internet>' | tail -1"
+            )
+
+        def folder_of(token):
+            maildir = "/data/mail/testuser"
+            if mail.execute(f"grep -rlq {token} {maildir}/.Junk/new {maildir}/.Junk/cur")[0] == 0:
+                return "junk"
+            if mail.execute(f"grep -rlq {token} {maildir}/new {maildir}/cur")[0] == 0:
+                return "inbox"
+            return None
+
+        cases = {
+            # token: (sender, expected outcome)
+            "dmarc-own-domain-spoof": ("ceo@test.local", "rejected"),
+            "dmarc-reject-policy": ("billing@reject.example.org", "rejected"),
+            "dmarc-quarantine-policy": ("news@quarantine.example.org", "junk"),
+            "dmarc-aligned-control": ("boss@aligned.example.org", "inbox"),
+        }
+
+        results = {}
+        for token, (sender, _) in cases.items():
+            results[token] = send_dmarc_case(sender, token)
+
+        time.sleep(5)  # let accepted messages pass through rspamd -> LMTP -> dovecot
+
+        for token, (sender, expected) in cases.items():
+            status, output = results[token]
+            log_line = task_log(token)
+            print(f"{token} ({sender}): {log_line}")
+
+            if expected == "rejected":
+                assert status != 0 and re.search(r"^<\*\* 5\d\d", output, re.M), \
+                    f"{sender}: expected permanent SMTP rejection, got:\n{output}"
+                # The action must be forced by the DMARC module, not reached by
+                # score (test-environment scores can be high on their own)
+                assert 'forced: reject "Action set by DMARC"' in log_line, \
+                    f"{sender}: rejection not forced by DMARC policy: {log_line}"
+                assert folder_of(token) is None, f"{sender}: rejected message was delivered"
+            else:
+                assert status == 0, f"{sender}: expected acceptance, got:\n{output}"
+                actual = folder_of(token)
+                assert actual == expected, f"{sender}: expected delivery to {expected}, found in {actual}"
+
+        quarantine = task_log("dmarc-quarantine-policy")
+        assert 'forced: add header "Action set by DMARC"' in quarantine, \
+            f"quarantine not forced by DMARC policy: {quarantine}"
+        # Control proves the DNS records are served and evaluated (SPF + DMARC pass)
+        control = task_log("dmarc-aligned-control")
+        assert "DMARC_POLICY_ALLOW" in control and "R_SPF_ALLOW" in control, \
+            f"control message did not pass DMARC: {control}"
+        print("SUCCESS: DMARC policies enforced (own-domain spoof and p=reject rejected, "
+              "p=quarantine to Junk, authorized sender to inbox)")
 
     # Test IMAP accessibility from external client
     with subtest("IMAP accessible from external client"):

@@ -982,6 +982,81 @@ IMAP_EOF
     return $failed
 }
 
+test_dmarc_forged() {
+    log_info "=== DMARC enforcement test (forged From: @${DOMAIN}) ==="
+
+    if ! wait_for_unit "podman-opensmtpd.service" 18; then
+        log_error "OpenSMTPd service not ready."
+        return 1
+    fi
+    if ! wait_for_unit "podman-rspamd.service" 18; then
+        log_error "Rspamd service not ready."
+        return 1
+    fi
+
+    local token="dmarc-e2e-$(date +%s)"
+    local forged_from="dmarc-e2e-forgery@${DOMAIN}"
+    log_info "Sending unauthenticated message forging From: $forged_from to port 25..."
+
+    # Runs on the server and connects to port 25 on the instance's private VPC
+    # address: the sender is unauthenticated, non-local to rspamd, and not
+    # permitted by our SPF record, just like an outside forger. (Sending from
+    # this machine instead is unreliable: residential ISPs block port 25, and
+    # OpenSMTPd's rDNS filters would reject most client IPs first.)
+    local result
+    result=$(ssh $SSH_OPTS "root@${INSTANCE_IP}" bash -s -- "$token" "$forged_from" "$E2E_EMAIL" <<'REMOTE'
+token="$1"; from="$2"; to="$3"
+ip=$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1 | head -1)
+echo "SOURCE_IP=$ip"
+swaks --server "$ip" --port 25 --from "$from" --to "$to" \
+    --header "Subject: DMARC e2e forgery test $token (should have been rejected)" \
+    --header "Message-Id: <$token@e2e.invalid>" \
+    --body "Forged-sender test from deploy.sh e2e. If you received this, DMARC enforcement is NOT working." 2>&1
+echo "SWAKS_EXIT=$?"
+sleep 2
+echo "TASK_LOG=$(podman logs --since 10m rspamd 2>&1 | grep rspamd_task_write_log | grep "<$token@e2e.invalid>" | tail -1)"
+REMOTE
+    ) || true
+
+    local source_ip swaks_exit task_log
+    source_ip=$(echo "$result" | sed -n 's/^SOURCE_IP=//p')
+    swaks_exit=$(echo "$result" | sed -n 's/^SWAKS_EXIT=//p')
+    task_log=$(echo "$result" | sed -n 's/^TASK_LOG=//p')
+    log_verbose "Source IP: $source_ip"
+    log_verbose "SMTP transcript:"$'\n'"$result"
+
+    if [[ "$swaks_exit" == "0" ]]; then
+        log_error "Forged message was ACCEPTED: DMARC policy is not being enforced!"
+        log_error "(It was delivered to $E2E_EMAIL with subject containing $token.)"
+        log_error "rspamd verdict: ${task_log:-<not found>}"
+        return 1
+    fi
+
+    if ! echo "$result" | grep -q '^<\*\* 5'; then
+        log_error "Forged message was not permanently rejected (expected a 5xx reply)."
+        echo "$result"
+        return 1
+    fi
+
+    if [[ "$task_log" == *'forced: reject "Action set by DMARC"'* ]]; then
+        log_info "Forged message rejected by DMARC policy (source $source_ip)."
+        log_verbose "rspamd verdict: $task_log"
+        log_info "DMARC enforcement test passed!"
+        return 0
+    fi
+
+    # Rejected, but not by DMARC: explain the most likely cause
+    if echo "$result" | grep -qi 'rDNS'; then
+        log_error "Rejected by OpenSMTPd's rDNS filters before reaching rspamd (source $source_ip),"
+        log_error "so DMARC enforcement could not be tested from this address."
+    else
+        log_error "Forged message was rejected, but not by DMARC policy."
+        log_error "rspamd verdict: ${task_log:-<no rspamd verdict found; rejected before scanning>}"
+    fi
+    echo "$result" | grep -E '^(<\*\*|<-|SOURCE_IP)'
+    return 1
+}
+
 # Query a DNS record and compare against an expected value.
 # Retries up to 18 times (3 minutes) for propagation.
 # Usage: verify_dns_record <label> <type> <name> <expected> [<grep_filter>]
@@ -1111,6 +1186,7 @@ phase_e2e() {
 
     test_mail || failed=1
     test_dkim || failed=1
+    test_dmarc_forged || failed=1
 
     # Summary
     if [[ $failed -eq 0 ]]; then
